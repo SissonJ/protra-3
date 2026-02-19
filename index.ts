@@ -92,6 +92,7 @@ type Results = {
   successfulTxs: number,
   failedTxs: number,
   failedQueries: number,
+  lastBlockHeight: number,
 }
 
 type BatchQueryResponse = {
@@ -122,7 +123,7 @@ type PoolInfo = {
 
 config();
 
-if(!process.env.NODE 
+if(!process.env.LCD_NODE 
    || !process.env.CHAIN_ID
    || !process.env.PRIVATE_KEY
    || !process.env.WALLET_ADDRESS
@@ -133,7 +134,6 @@ if(!process.env.NODE
    || !process.env.MONEY_MARKET_ADDRESS
    || !process.env.ROUTER_ADDRESS
    || !process.env.MINIMUM_PROFIT
-   || !process.env.BORROW_AMOUNT
   ) {
   throw new Error('Missing env variables are required in the .env file');
 }
@@ -144,7 +144,7 @@ const encryptionSeed = process.env.ENCRYPTION_SEED
   : undefined;
 
 const client = new SecretNetworkClient({
-  url: process.env.NODE!,
+  url: process.env.LCD_NODE!,
   chainId: process.env.CHAIN_ID!,
   wallet: new Wallet(process.env.PRIVATE_KEY!),
   walletAddress: process.env.WALLET_ADDRESS!,
@@ -180,7 +180,7 @@ const getCentralTime = (date: Date): string => {
 
 const logger = {
   error: (msg: string, time: Date, error?: any) => {
-    console.error(`[${getCentralTime(time)} ERROR] ${msg}`, error);
+    console.error(`[${getCentralTime(time)} ERROR] ${JSON.stringify(msg)}`, error);
   },
   info: (msg: string, time: Date) => {
     console.log(`[${getCentralTime(time)} INFO] ${msg}`);
@@ -196,6 +196,7 @@ async function main() {
       failedTxs: 0,
       failedQueries: 0,
       lastFailure: 0,
+      lastBlockHeight: 0,
     };
     fs.writeFileSync(`./results.txt`, JSON.stringify(initialState));
   }
@@ -204,6 +205,31 @@ async function main() {
   const results: Results = JSON.parse(resultsUnparsed);
 
   const now = new Date();
+
+  let blockResponse;
+  try {
+    blockResponse = await client.query.tendermint.getLatestBlock({})
+  } catch (e: any)  {
+    if(e.message.includes('invalid json response')) {
+      results.failedQueries += 1;
+      fs.writeFileSync('./results.txt', JSON.stringify(results, null, 2));
+      return;
+    }
+    if(e.message.includes('FetchError')) {
+      results.failedQueries += 1;
+      fs.writeFileSync('./results.txt', JSON.stringify(results, null, 2));
+      return;
+    }
+    fs.writeFileSync('./results.txt', JSON.stringify(results, null, 2));
+    throw new Error(e);
+  }
+  const blockHeight = blockResponse?.block?.header?.height;
+  if(blockHeight !== undefined && Number(blockHeight) !== results.lastBlockHeight) {
+    results.lastBlockHeight = Number(blockHeight);
+  } else {
+    return;
+  }
+
 
   if (results.start === undefined ||  now.getTime() - (results.lastUpdate ?? 0) > 3_600_000 * 2) {
     if(results.start === undefined) {
@@ -233,7 +259,7 @@ async function main() {
     results.failedQueries = 0; // reset query errors after logging
   }
 
-  if( now.getTime() - results.lastFailure < 1_800_000) {
+  if( now.getTime() - results.lastFailure < 0) { // 600_000
     // Don't run if the last failure was less than 1 half hour ago
     return;
   }
@@ -348,8 +374,8 @@ async function main() {
     computeBaseIn(dir1.base0, dir1.x0, fee, dir1.x1, dir1.y1, fee, dir1.y2, dir1.base2, fee)
       .baseIn2
   );
-  const dir0InputsCapped = BigNumber.min(results.borrowAmount ?? 0, dir0Inputs);
-  const dir1InputsCapped = BigNumber.min(results.borrowAmount ?? 0, dir1Inputs);
+  const dir0InputsCapped = BigNumber.min(results.borrowAmount ?? 1, dir0Inputs);
+  const dir1InputsCapped = BigNumber.min(results.borrowAmount ?? 1, dir1Inputs);
 
   const dir0Profit = cppm3(
     dir0InputsCapped, 
@@ -411,8 +437,6 @@ async function main() {
     results.profit.shift();
   }
 
-  console.log(profit);
-
   // If tx threshold is not met
   if(profit.lt(process.env.MINIMUM_PROFIT!)) {
     fs.writeFileSync('./results.txt', JSON.stringify(results, null, 2));
@@ -472,7 +496,7 @@ async function main() {
   const executeResponse = await client.tx.broadcast(
     msgs,
     {
-      gasLimit: 3_200_000, // 2250000 swap, 400000 borrow, 400000 repay
+      gasLimit: 2_500_000, // 2250000 swap, 400000 borrow, 400000 repay
       feeDenom: 'uscrt',
     },
   )
@@ -486,12 +510,12 @@ async function main() {
   }
   if(executeResponse.code === 0) {
     logger.info(`ATTEMPT SUCCESSFUL - ${executeResponse.transactionHash} - Profit: ${
-      profit.toNumber()}`, now);
+      profit.toNumber() / 10**6}, Input: ${input.toNumber() / 10**6}`, now);
     //logger.info(JSON.stringify(executeResponse.jsonLog, null, 2), now);
     results.successfulTxs += 1;
   } else {
     logger.info(`ATTEMPT FAILED - ${executeResponse.transactionHash} - Profit: ${
-      profit.toNumber()}`, now);
+      profit.toNumber() / 10**6}, Input: ${input.toNumber() / 10**6}`, now);
     logger.info(JSON.stringify(executeResponse.rawLog), now);
     results.failedTxs += 1;
     results.lastFailure = now.getTime();
@@ -500,4 +524,4 @@ async function main() {
   fs.writeFileSync('./results.txt', JSON.stringify(results, null, 2));
 }
 
-main().catch((error:any) => { logger.error(error?.message, new Date());});
+main().catch((error:any) => { console.log(error); logger.error(error, new Date());});
